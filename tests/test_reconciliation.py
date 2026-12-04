@@ -132,6 +132,39 @@ def test_direction_falls_back_to_amount_sign_or_conflict():
     assert any("无法识别" in item for item in records[0].warnings)
 
 
+def test_direction_column_detected_by_values_when_header_is_unusual():
+    """表头不标准（记账方向 / 收付类型）时按单元格取值识别方向列。"""
+    data = workbook(["付款单位", "金额", "记账方向"],
+                    [["甲公司", "100.00", "借"], ["乙公司", "100.00", "贷"],
+                     ["丙公司", "100.00", "借"], ["丁公司", "100.00", "贷"]])
+    frame = read_sheet(data, "l.xlsx", "明细", 2)
+    mapping = suggest_mapping(frame.columns, frame)
+    assert mapping["direction"] == "记账方向"
+    records = normalize(frame, "ledger", "l.xlsx", "明细", 2, mapping, fingerprint(data))
+    assert [r.direction for r in records] == ["IN", "OUT", "IN", "OUT"]
+
+    data = workbook(["付款单位", "金额", "收付类型"],
+                    [["甲公司", "100.00", "收入"], ["乙公司", "100.00", "支出"],
+                     ["丙公司", "100.00", "收入"], ["丁公司", "100.00", "支出"]])
+    frame = read_sheet(data, "b.xlsx", "明细", 2)
+    assert suggest_mapping(frame.columns, frame)["direction"] == "收付类型"
+
+
+def test_direction_detection_ignores_amount_and_note_columns():
+    """借方发生额/贷方发生额是金额列，摘要里的零星收付字样也不能当成方向列。"""
+    data = workbook(["付款单位", "借方发生额", "贷方发生额", "摘要"],
+                    [["甲公司", "100.00", "", "收款"], ["乙公司", "100.00", "", "付款"],
+                     ["丙公司", "100.00", "", "收款"], ["丁公司", "100.00", "", "付款"]])
+    frame = read_sheet(data, "l.xlsx", "明细", 2)
+    assert suggest_mapping(frame.columns, frame)["direction"] == ""
+
+    data = workbook(["付款单位", "金额", "摘要"],
+                    [["甲公司", "100.00", "收款"], ["乙公司", "100.00", "办公费"],
+                     ["丙公司", "100.00", "付款"], ["丁公司", "100.00", "房租"]])
+    frame = read_sheet(data, "b.xlsx", "明细", 2)
+    assert suggest_mapping(frame.columns, frame)["direction"] == ""
+
+
 def test_demo_samples_carry_direction_columns(task):
     """合成样例带「符号 / 借贷方向」列，两类方向都能演示。"""
     assert {r.direction for r in task.records} == {"IN", "OUT"}

@@ -1,2 +1,2 @@
-build 2026-12-04T14:26+08:00
-direction (debit/credit) + reviewed-group delete
+build 2026-12-04T14:35+08:00
+direction auto-detect + reviewed-group delete

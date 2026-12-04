@@ -155,10 +155,61 @@ def read_sheet(content: bytes, filename: str, sheet: str, header_row: int = 1):
     return frame
 
 
-def suggest_mapping(columns):
+def _flat_name(value):
+    """列名归一：全角/半角、空格、括号、标点都去掉，减少「借贷方向（借/贷）」这类差异。"""
+    text_value = unicodedata.normalize("NFKC", str(value))
+    return re.sub(r"[\s()\[\]{}<>:：/、,，.。;；_\-—–+*#]+", "", text_value).lower()
+
+
+def _direction_token(value):
+    token = unicodedata.normalize("NFKC", str(value)).strip().lower()
+    return {"＋": "+", "－": "-", "−": "-"}.get(token, token)
+
+
+# 能代表收付方向的单元格取值（与 resolve_direction 的识别范围一致）
+DIRECTION_TOKENS = ({"+", "-"} | DEBIT_WORDS | CREDIT_WORDS | INCOME_WORDS | EXPENSE_WORDS)
+# 这些列名即使取值像方向，也不当作方向列（金额、日期、账号等）
+NOT_DIRECTION_HINTS = ("金额", "发生额", "余额", "额度", "日期", "时间", "编号", "账号", "户名",
+                       "名称", "摘要", "备注", "附言", "用途")
+DIRECTION_NAME_HINTS = ("借贷", "收付", "收支", "方向", "符号", "标志", "标识", "进出", "存取")
+
+
+def detect_direction_column(frame, columns):
+    """没有标准列名时，按单元格取值识别借贷方向列。
+
+    财务系统导出的表头五花八门（记账方向、收付类型、借贷标志、借/贷……），
+    只看列名会漏；这里取样前 200 行，取值 80% 以上是 +/−、借/贷、收/付、收入/支出 的列
+    才认作方向列，并优先列名本身就带「借贷 / 收付 / 方向 / 符号」的列。
+    """
+    sample = frame.head(200)
+    best, best_score = "", 0.0
+    for column in columns:
+        if any(hint in _flat_name(column) for hint in NOT_DIRECTION_HINTS):
+            continue
+        values = [_direction_token(v) for v in sample[column].tolist()
+                  if str(v).strip() and str(v).strip().lower() != "nan"]
+        if not values:
+            continue
+        hits = sum(1 for item in values if item in DIRECTION_TOKENS)
+        if hits < 3 or hits / len(values) < 0.8:
+            continue
+        score = hits / len(values) + (0.5 if any(h in _flat_name(column) for h in DIRECTION_NAME_HINTS) else 0)
+        if score > best_score:
+            best, best_score = column, score
+    return best
+
+
+def suggest_mapping(columns, frame=None):
+    """按列名（以及可选的单元格取值）给出标准字段的建议映射。"""
     columns = list(columns)
-    return {field: next((c for c in columns if c.strip() in names), "")
-            for field, names in ALIASES.items()}
+    flat = {field: {_flat_name(name) for name in names} for field, names in ALIASES.items()}
+    mapping = {field: next((c for c in columns if _flat_name(c) in flat[field]), "")
+               for field in ALIASES}
+    if frame is not None and not mapping.get("direction"):
+        picked = detect_direction_column(frame, [c for c in columns if c not in mapping.values()])
+        if picked:
+            mapping["direction"] = picked
+    return mapping
 
 
 def text(value):

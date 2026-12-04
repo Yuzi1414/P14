@@ -848,7 +848,7 @@ elif page == "导入与字段确认":
                         header = int(st.number_input("表头所在行", min_value=1, max_value=100, value=1, key=ikey + "_header"))
                         frame = read_sheet(content, upload.name, selected_sheet, header)
                         st.dataframe(frame.head(8).astype(str), hide_index=True, width="stretch")
-                        defaults = suggest_mapping(frame.columns)
+                        defaults = suggest_mapping(frame.columns, frame)
                         if st.button("请 AI 建议字段与清洗方式", key=ikey + "_ai",
                                      disabled=not ai_ok, help=None if ai_ok else _ai["hint"]):
                             submit_ai("mapping", {"standard_fields": FIELDS, "columns": list(frame.columns),
@@ -872,6 +872,9 @@ elif page == "导入与字段确认":
                                 mapping[field] = st.selectbox(field_label, columns,
                                     index=columns.index(defaults[field]) if defaults[field] in columns else 0,
                                     format_func=lambda value: value or "未映射", key=widget_key)
+                        if not mapping.get("direction"):
+                            st.caption("未找到可识别的借贷方向 / 符号列：本工作表按金额正负号判断收付方向"
+                                       "（负数为支出）。若表里有借/贷、收/付、+/− 列，请在上面手动选择。")
                         if st.button("确认映射并加入待对账数据", key=ikey + "_confirm"):
                             if not actor.strip():
                                 st.error("请在左侧填写操作人")
