@@ -23,7 +23,7 @@ from reconcile.engine import candidate_records
 from reconcile.exporter import group_rows, money, record_rows, workbook_bytes
 from reconcile.importer import fingerprint, normalize, read_sheet, sheet_names, suggest_mapping
 from reconcile.models import FIELDS, RULE_VERSION, SOURCES, Task
-from reconcile.service import accept_candidate, confirm_all_matched, create_task, record_review
+from reconcile.service import accept_candidate, confirm_all_matched, create_task, delete_group, record_review
 from reconcile.storage import build_store, review_status, timestamp
 
 # 线上进程可能一直在运行：Streamlit 会重新执行本文件，但已导入的 reconcile.auth
@@ -548,6 +548,44 @@ def group_label(group):
     return f"{group.label} · {sources}"
 
 
+def delete_group_block(task, group, actor, can_edit):
+    """复核完成后删除这条结果组：先有复核结论，再勾选确认，才允许删除。"""
+    status = review_status(task, group.id)
+    with st.expander("删除这条数据（复核完成后清理）"):
+        st.caption(f"删除会从当前任务移除该结果组的 {len(group.record_ids)} 条原始记录与核对关系。"
+                   "其它结果组不会重新配对，已有复核结论保持不变。删除不可撤销："
+                   "需要找回时用「交付与说明」里的对账包，或重新导入原始表格再对账。")
+        if not can_edit:
+            st.info("复核账号只读：删除属于修改对账数据，只能由导入账号或管理员处理。")
+            return
+        if status == "待复核":
+            st.warning("该结果组还没有复核结论。请先在上方提交「确认」或「驳回」，确认数据没问题后再删除。")
+            return
+        sure = st.checkbox(f"我确认「{group.label}」已复核（当前 {status}），且这条数据不需要保留",
+                           key="del_ok_" + group.id)
+        if st.button("删除这条结果组", key="del_" + group.id, type="primary", disabled=not sure):
+            try:
+                removed = delete_group(task, group.id, actor)
+            except ValueError as exc:
+                st.error(str(exc))
+                return
+            log_action("删除结果组", f"{group.label} · {group.status} · 删除 {removed} 条记录")
+            if task.records:
+                persist()
+                _touch_active()
+                st.session_state["review_flash"] = f"已删除「{group.label}」及其 {removed} 条记录。"
+            else:
+                # 最后一个结果组也删掉了：工作区没有可核对的数据，直接清空，方便重新导入。
+                try:
+                    store.clear()
+                except OSError:
+                    pass
+                st.session_state.task = None
+                _clear_task_state()
+                st.session_state["review_flash"] = "最后一个结果组已删除，当前工作区已清空，可重新导入数据。"
+            st.rerun()
+
+
 def entry_rows(task):
     """按导入批次汇总录入情况：哪份文件由谁在什么时间确认导入、一共多少条记录。
 
@@ -938,8 +976,9 @@ elif page == "结果与人工复核":
                         st.rerun()
                     except ValueError as exc:
                         st.error(str(exc))
+            delete_group_block(task, group, actor, can_import)
             if not can_import:
-                st.caption("复核账号只读：候选补配、建立关联属于修改对账数据，只能由导入账号处理；此处仅可提交复核结论。")
+                st.caption("复核账号只读：删除结果组、候选补配、建立关联属于修改对账数据，只能由导入账号处理；此处仅可提交复核结论。")
             orphan_pairs = [p for p in task.pairs
                             if p.id in group.pair_ids and len(p.left_ids + p.right_ids) == 1] if can_import else []
             if orphan_pairs:

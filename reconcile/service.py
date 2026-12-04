@@ -51,6 +51,40 @@ def confirm_all_matched(task, actor, note="一键确认全部已匹配组（未�
     return len(pending)
 
 
+def delete_group(task, group_id, actor, note=""):
+    """删除一个已经人工复核过的结果组，连同它包含的原始记录。
+
+    用途：复核完成、确认这条数据没有问题、也不需要继续留在结果里时，把它清理掉。
+    约束与取舍：
+    - 只允许删除已有复核结论（确认 / 驳回）的组，避免把还没看过的记录误删；
+    - 只移除该组和它的记录、核对关系，其余结果组不重新配对，已有复核结论保持原样；
+    - 删除动作写进 task.reviews（group_id 留空，附被删组的信息），导出「复核记录」仍可追溯；
+      被删组原来的确认 / 驳回记录也保留，不抹掉是谁在什么时候核过它。
+    返回本次删除的记录条数。
+    """
+    actor = (actor or "").strip()
+    if not actor:
+        raise ValueError("请先登录后再删除")
+    group = next((g for g in task.groups if g.id == group_id), None)
+    if group is None:
+        raise ValueError("结果组不存在，可能已被删除；请刷新结果后重试")
+    status = review_status(task, group_id)
+    if status == "待复核":
+        raise ValueError("该结果组还没有复核结论，请先提交「确认」或「驳回」再删除")
+    doomed = set(group.record_ids)
+    records = [r for r in task.records if r.id not in doomed]
+    pairs = [p for p in task.pairs if not doomed.intersection(p.left_ids + p.right_ids)]
+    groups = engine.assemble_groups(records, pairs)
+    engine.assert_coverage(records, pairs, groups)
+    task.records, task.pairs, task.groups = records, pairs, groups
+    task.reviews.append({"id": uuid.uuid4().hex, "group_id": "", "action": "删除结果组",
+                         "actor": actor, "note": (note or "").strip(), "at": timestamp(),
+                         "deleted_group": group_id, "deleted_label": group.label,
+                         "deleted_status": group.status, "deleted_review": status,
+                         "deleted_records": sorted(doomed)})
+    return len(doomed)
+
+
 def accept_candidate(task, record_id, candidate_id, actor, note):
     """Manually join one bank record with one ledger record (or the reverse)."""
     if not actor.strip() or not note.strip():

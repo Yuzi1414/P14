@@ -13,7 +13,7 @@ from reconcile.engine import assert_coverage, candidate_records, evaluate, run
 from reconcile.exporter import group_rows, workbook_bytes
 from reconcile.importer import fingerprint, normalize, parse_amount, parse_date, read_sheet, suggest_mapping
 from reconcile.models import Record
-from reconcile.service import accept_candidate, confirm_all_matched, create_task, record_review
+from reconcile.service import accept_candidate, confirm_all_matched, create_task, delete_group, record_review
 from reconcile.storage import Store, review_status
 
 
@@ -216,6 +216,62 @@ def test_batch_confirm_persists(task, tmp_path):
     restored = Store(tmp_path / "task.db").load()
     assert all(review_status(restored, g.id) == "已确认" for g in _matched(restored))
     assert any(item.get("batch") for item in restored.reviews)
+
+
+def test_delete_reviewed_group_keeps_the_other_groups(task):
+    """复核后删除一条结果组：只移除该组和它的记录，其它组不重新配对。"""
+    group = next(g for g in task.groups if g.status == "未匹配")
+    record_review(task, group.id, "确认", "复核员", "确认这条不需要保留")
+    before = {g.id: (g.status, tuple(g.record_ids), tuple(g.pair_ids))
+              for g in task.groups if g.id != group.id}
+    removed = delete_group(task, group.id, "复核员")
+    assert removed == len(group.record_ids)
+    assert group.id not in {g.id for g in task.groups}
+    assert not set(group.record_ids) & {r.id for r in task.records}
+    assert {g.id: (g.status, tuple(g.record_ids), tuple(g.pair_ids)) for g in task.groups} == before
+    assert_coverage(task.records, task.pairs, task.groups)
+    # 删除动作留痕，被删组原来的确认记录也保留，导出里能追溯
+    entry = task.reviews[-1]
+    assert entry["action"] == "删除结果组" and entry["deleted_group"] == group.id
+    assert entry["deleted_status"] == "未匹配" and entry["deleted_review"] == "已确认"
+    assert entry["deleted_records"] == sorted(group.record_ids)
+    assert review_status(task, group.id) == "已确认"
+
+
+def test_delete_requires_review_conclusion(task):
+    group = next(g for g in task.groups if g.status == "异常差异")
+    with pytest.raises(ValueError, match="复核结论"):
+        delete_group(task, group.id, "复核员")
+    assert group.id in {g.id for g in task.groups}
+
+
+def test_delete_requires_actor_and_existing_group(task):
+    group = next(g for g in task.groups if g.status == "未匹配")
+    record_review(task, group.id, "驳回", "复核员", "分类口径待确认")
+    with pytest.raises(ValueError, match="先登录"):
+        delete_group(task, group.id, "   ")
+    with pytest.raises(ValueError, match="不存在"):
+        delete_group(task, "g_missing", "复核员")
+
+
+def test_delete_batch_confirmed_matched_group(task):
+    confirm_all_matched(task, "复核员")
+    group = next(g for g in task.groups if g.status == "已匹配")
+    delete_group(task, group.id, "复核员")
+    assert group.id not in {g.id for g in task.groups}
+    assert_coverage(task.records, task.pairs, task.groups)
+
+
+def test_delete_last_group_leaves_an_empty_task(task, tmp_path):
+    for group in list(task.groups):
+        record_review(task, group.id, "确认", "复核员", "清理演示")
+        delete_group(task, group.id, "复核员")
+    assert task.records == [] and task.pairs == [] and task.groups == []
+    db = Store(tmp_path / "task.db")
+    db.save(task)
+    restored = Store(tmp_path / "task.db").load()
+    assert restored.records == [] and restored.groups == []
+    assert sum(item["action"] == "删除结果组" for item in restored.reviews) == 14
 
 
 def test_candidate_manual_link_from_either_side(task):

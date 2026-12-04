@@ -138,6 +138,52 @@ def test_combined_role_can_import_review_and_see_entries(tmp_path, monkeypatch):
     assert "录入人" in detail.columns
 
 
+def test_delete_group_from_review_page(tmp_path, monkeypatch):
+    """复核页删除：先有复核结论，勾选确认后删除该组；其它组与复核记录不受影响。"""
+    import reconcile.storage as storage
+    import reconcile.auth as auth_mod
+    import reconcile.audit as audit_mod
+    import reconcile.ai as ai
+    monkeypatch.setattr(storage, "Store", lambda path: Store(tmp_path / "ui.db"))
+    monkeypatch.setattr(auth_mod, "build_auth", lambda path: AuthStore(tmp_path / "users.json"))
+    monkeypatch.setattr(audit_mod, "build_audit", lambda path: AuditStore(tmp_path / "audit.db"))
+    monkeypatch.setattr(ai.LocalAI, "health", lambda self: False)
+    path = Path(__file__).resolve().parents[1] / "app.py"
+    app = AppTest.from_file(str(path), default_timeout=30).run()
+
+    app.text_input[0].set_value("admin")
+    app.text_input[1].set_value("admin123")
+    next(b for b in app.button if b.label.startswith("登录")).click().run()
+    next(b for b in app.button if b.label == "加载合成演示并运行对账").click().run()
+    app.sidebar.radio[0].set_value("结果与人工复核").run()
+    assert not app.exception
+
+    task = app.session_state["task"]
+    total = len(task.groups)
+    # 未复核的组不能删：提示先提交复核结论
+    assert any("请先在上方提交「确认」或「驳回」" in (w.value or "") for w in app.warning)
+
+    # 一键确认全部已匹配后，选中其中一组并删除
+    next(b for b in app.button if b.label.startswith("一键确认全部已匹配")).click().run()
+    target = next(g for g in app.session_state["task"].groups if g.status == "已匹配")
+    app.selectbox[0].set_value(target.id).run()
+    assert not app.exception
+    next(c for c in app.checkbox if c.label.startswith("我确认")).check().run()
+    next(b for b in app.button if b.label == "删除这条结果组").click().run()
+    assert not app.exception
+    assert any("已删除" in (s.value or "") for s in app.success)
+
+    after = app.session_state["task"]
+    assert len(after.groups) == total - 1
+    assert target.id not in {g.id for g in after.groups}
+    assert not set(target.record_ids) & {r.id for r in after.records}
+    # 其它已匹配组的复核结论保持已确认
+    assert all(review_status(after, g.id) == "已确认" for g in after.groups if g.status == "已匹配")
+    actions = [event["action"] for event in AuditStore(tmp_path / "audit.db").recent(50)]
+    assert "删除结果组" in actions
+    assert any(item["action"] == "删除结果组" for item in after.reviews)
+
+
 def test_one_click_confirm_all_matched(tmp_path, monkeypatch):
     """复核页的一键确认：只确认已匹配组，写审计记录，异常/未匹配保持待复核。"""
     import reconcile.storage as storage
