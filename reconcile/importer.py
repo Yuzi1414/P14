@@ -3,6 +3,7 @@ import hashlib
 import io
 import math
 import re
+import unicodedata
 from datetime import date, datetime
 from decimal import Decimal, InvalidOperation, localcontext
 from pathlib import Path
@@ -16,7 +17,67 @@ ALIASES = {
              "往来对象", "户名", "客户名称", "姓名"],
     "amount": ["金额", "付款金额", "交易金额", "入账金额", "发生额", "记账金额", "收费金额", "缴费金额"],
     "date": ["业务日期", "日期", "交易日期", "入账日期", "记账日期", "付款日期"],
+    # 借贷方向：企业账用「借方 / 贷方」，银行流水用「借 / 贷」或「+ / −」符号
+    "direction": ["借贷方向", "借贷标志", "借贷方", "借方贷方", "借贷标识", "借贷", "方向",
+                  "收付方向", "收付标志", "收支方向", "收支标志", "交易方向", "资金方向",
+                  "符号", "标识", "正负号"],
 }
+
+# 借贷 / 符号列到收付方向的换算。
+# 中国银行流水不分借贷，只有 +/-；其他银行借方=支出、贷方=收入；
+# 企业账（财务往来账）按财务确认的口径：借方=收入、贷方=支出。
+DEBIT_WORDS = {"借方", "借", "借记", "借方发生额"}
+CREDIT_WORDS = {"贷方", "贷", "贷记", "贷方发生额"}
+INCOME_WORDS = {"收入", "收", "收款", "进账", "入账", "转入", "收方", "存入"}
+EXPENSE_WORDS = {"支出", "支", "付款", "出账", "转出", "付方", "支取"}
+
+
+def resolve_direction(source, value, signed):
+    """按「借贷方向 / 符号」列判断收付方向，返回 (direction, note, warning)。
+
+    - `+` / `-` 符号：与银行类型无关，`+` 收入、`-` 支出（中国银行流水用这一列）
+    - 借方 / 贷方：企业账 借方=收入、贷方=支出；银行流水 借方=支出、贷方=收入
+    - 收 / 付、收入 / 支出：直接采用
+    - 没有映射或值无法识别：退回金额正负号，并写明原因
+
+    方向决定有符号金额（收入为正、支出为负），所以它是对账依据的一部分。
+    """
+    raw = unicodedata.normalize("NFKC", text(value))
+    raw = re.sub(r"[\s:：,，]", "", raw).lower()
+    shown = text(value).strip()
+    direction, note = "", ""
+    if raw in {"+", "正", "正号"}:
+        direction, note = "IN", "符号 +（收入）"
+    elif raw in {"-", "−", "负", "负号"}:
+        direction, note = "OUT", "符号 -（支出）"
+    elif raw in DEBIT_WORDS:
+        if source == "ledger":
+            direction, note = "IN", "借方（企业账记收入）"
+        else:
+            direction, note = "OUT", "借方（银行记支出）"
+    elif raw in CREDIT_WORDS:
+        if source == "ledger":
+            direction, note = "OUT", "贷方（企业账记支出）"
+        else:
+            direction, note = "IN", "贷方（银行记收入）"
+    elif raw in INCOME_WORDS:
+        direction, note = "IN", f"「{shown}」记收入"
+    elif raw in EXPENSE_WORDS:
+        direction, note = "OUT", f"「{shown}」记支出"
+    warning = ""
+    if direction and signed is not None:
+        if (direction == "IN" and signed < 0) or (direction == "OUT" and signed > 0):
+            warning = f"借贷方向「{shown}」与金额正负号相反，已按借贷方向取数，请复核"
+    if not direction:
+        if raw:
+            warning = f"借贷方向「{shown}」无法识别，已按金额正负号判断"
+        if signed is None:
+            direction, note = "IN", "金额缺失，方向未知"
+        elif signed < 0:
+            direction, note = "OUT", "金额为负（支出）"
+        else:
+            direction, note = "IN", "金额为正（收入）"
+    return direction, note, warning
 
 
 def fingerprint(content: bytes) -> str:
@@ -180,7 +241,11 @@ def normalize(frame, source, filename, sheet, header_row, mapping, file_hash):
             record.amount_cents = abs(signed)
         except ValueError as exc:
             record.errors.append(str(exc))
-        record.direction = "OUT" if signed is not None and signed < 0 else "IN"
+        # 方向优先取「借贷方向 / 符号」列，没有该列才退回金额正负号。
+        record.direction, record.direction_note, direction_warning = resolve_direction(
+            source, get("direction"), signed)
+        if direction_warning:
+            record.warnings.append(direction_warning)
         record.currency = "CNY"
         if mapping.get("date"):
             try:

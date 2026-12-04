@@ -5,7 +5,7 @@ from collections import Counter
 from openpyxl import Workbook
 from openpyxl.styles import Alignment, Font, PatternFill
 
-from .models import SOURCES
+from .models import DIRECTION_LABELS, SOURCES
 from .storage import review_status
 
 
@@ -17,10 +17,16 @@ def money(cents):
     return f"{sign}{cents // 100}.{cents % 100:02d}"
 
 
+def direction_label(record):
+    """收付方向：收入 / 支出（由借贷方向、符号列或金额正负号判断得出）。"""
+    return DIRECTION_LABELS.get(record.direction, record.direction) if record else ""
+
+
 def record_rows(task):
     return [{"记录标识": r.id, "来源": SOURCES.get(r.source, r.source), "文件": r.file,
              "工作表": r.sheet, "原始行号": r.row, "付款单位": r.name, "业务日期": r.date,
              "金额(元)": money(r.signed_cents if r.signed_cents is not None else r.amount_cents),
+             "收付方向": direction_label(r), "方向依据": r.direction_note,
              "错误": "；".join(r.errors), "提示": "；".join(r.warnings)} for r in task.records]
 
 
@@ -48,6 +54,7 @@ def group_rows(task):
             "结果组": group.id,
             "付款单位": primary.name if primary else "",
             "金额(元)": money(primary.signed_cents if primary else None),
+            "收付方向": direction_label(primary),
             "自动分类": group.status,
             "人工复核": review_status(task, group.id),
             "原始记录数": len(group.record_ids),
@@ -107,7 +114,7 @@ def workbook_bytes(task):
     sheet("汇总", [{"项目": k, "值": v} for k, v in {
         "用途": "仅供辅助参考；演示规则未经财务确认，不用于正式财务结算",
         "任务": task.name, "创建时间": task.created_at, "规则": task.rules,
-        "对账依据": "付款单位 + 金额（精确到分；日期、编号不参与判定）",
+        "对账依据": "付款单位 + 金额（精确到分）+ 收付方向（借贷）；日期、编号不参与判定",
         "原始记录数": len(task.records), "结果组数": len(task.groups),
         "已匹配组数": counts["已匹配"], "未匹配组数": counts["未匹配"], "异常差异组数": counts["异常差异"],
         "待复核组数": sum(review_status(task, g.id) == "待复核" for g in task.groups),

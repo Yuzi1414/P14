@@ -4,11 +4,20 @@ from pathlib import Path
 
 from openpyxl import Workbook
 
-HEADERS = ["业务日期", "付款单位", "金额"]
+HEADERS = {"bank": ["业务日期", "付款单位", "金额", "符号"],
+           "ledger": ["业务日期", "付款单位", "金额", "借贷方向"]}
 
 
 def row(name, amount, day="2026-10-01"):
+    """金额写绝对值，收付方向单独放「符号 / 借贷方向」列（银行 +/−，企业账 借/贷）。"""
     return [day, name, amount]
+
+
+def direction_cell(source, amount):
+    negative = str(amount).strip().startswith("-")
+    if source == "bank":
+        return "-" if negative else "+"
+    return "贷方" if negative else "借方"
 
 
 def fixture_rows():
@@ -67,15 +76,19 @@ def generate(root):
         book = Workbook()
         ws = book.active
         ws.title = "演示明细"
-        ws.append(HEADERS)
-        for values in rows:
-            ws.append(values)
+        ws.append(HEADERS[source])
+        for day, name, amount in rows:
+            value = str(amount).strip()
+            if value.startswith("-"):
+                value = value[1:]
+            ws.append([day, name, value, direction_cell(source, amount)])
         ws.freeze_panes = "A2"
         for col in ws.columns:
             ws.column_dimensions[col[0].column_letter].width = 26
         note = book.create_sheet("使用说明")
         note.append(["全部为程序独立构造的合成演示数据，非财务处样例，不用于正式结算。"])
-        note.append(["对账只比较付款单位与金额；日期仅作备注。同一付款单位同金额多笔按导入顺序一一对应。"])
+        note.append(["对账比较付款单位、金额与收付方向；日期仅作备注。同一付款单位同金额多笔按导入顺序一一对应。"])
+        note.append(["收付方向：银行流水用「符号」+ 收入 / − 支出；企业账用「借贷方向」，借方收入、贷方支出。"])
         book.save(root / f"{names[source]}.xlsx")
     (root / "expected.json").write_text(json.dumps(EXPECTED, ensure_ascii=False, indent=2), encoding="utf-8")
 

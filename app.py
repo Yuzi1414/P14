@@ -22,7 +22,7 @@ from reconcile.demo import load_demo
 from reconcile.engine import candidate_records
 from reconcile.exporter import group_rows, money, record_rows, workbook_bytes
 from reconcile.importer import fingerprint, normalize, read_sheet, sheet_names, suggest_mapping
-from reconcile.models import FIELDS, RULE_VERSION, SOURCES, Task
+from reconcile.models import DIRECTION_LABELS, FIELDS, RULE_VERSION, SOURCES, Task
 from reconcile.service import accept_candidate, confirm_all_matched, create_task, delete_group, record_review
 from reconcile.storage import build_store, review_status, timestamp
 
@@ -327,7 +327,7 @@ def render_auth_gate():
             '<div class="login-title"><b>账务核对工作台</b><span>P14 / FINANCE OPS</span></div></div>',
             unsafe_allow_html=True,
         )
-        st.markdown('<p class="login-sub">银行流水 · 财务往来账 两方对账，按付款单位与金额自动配对。账号分「导入」「复核」「录入复核」三种角色：导入负责导入表格并建立对账，复核只查看结果并提交复核结论，录入复核两者都能做、还能查看他人的录入记录。注册即开通。</p>', unsafe_allow_html=True)
+        st.markdown('<p class="login-sub">银行流水 · 财务往来账 两方对账，按付款单位、金额与收付方向自动配对。账号分「导入」「复核」「录入复核」三种角色：导入负责导入表格并建立对账，复核只查看结果并提交复核结论，录入复核两者都能做、还能查看他人的录入记录。注册即开通。</p>', unsafe_allow_html=True)
         tab_login, tab_register = st.tabs(["登录", "注册"])
         with tab_login:
             with st.form("login_form"):
@@ -496,7 +496,7 @@ def render_suggestion(result):
     else:
         st.write(result.get("reason", "未提供解释"))
         st.caption("建议候选：" + (result.get("candidate_id") or "证据不足，未选择"))
-        fact_labels = {"name": "付款单位", "date": "日期", "amount": "金额"}
+        fact_labels = {"name": "付款单位", "date": "日期", "amount": "金额", "direction": "收付方向"}
         if result.get("verified_facts"):
             st.dataframe([{"程序核对字段": fact_labels.get(key.removesuffix("_exact"), key),
                            "是否完全一致": "缺少字段" if value is None else "是" if value else "否"}
@@ -538,7 +538,7 @@ def hero_html(cloud, ai):
     meta = "".join(f"<span>{chip}</span>" for chip in chips)
     return (f'<div class="hero"><div class="hero-eyebrow">{eyebrow_html(cloud)}</div>'
             '<h1>两方账务核对平台</h1>'
-            '<p>把重复核对交给规则，把判断依据留给财务人员。银行流水与财务往来账两方对账，只看付款单位与金额，所有自动结果均须人工复核。</p>'
+            '<p>把重复核对交给规则，把判断依据留给财务人员。银行流水与财务往来账两方对账，只看付款单位、金额与收付方向（借贷），所有自动结果均须人工复核。</p>'
             f'<div class="hero-meta">{meta}</div></div>')
 
 
@@ -779,7 +779,7 @@ if page == "对账总览":
     cols = st.columns(3)
     for col, num, title, description in zip(cols, ["01", "02", "03"],
         ["导入并确认字段", "规则核对与 AI 建议", "人工复核与导出"],
-        ["多份 Excel 统一映射，保留原始行号。", "按付款单位与金额精确配对，所有差异可追溯。", "自动分类与人工结论分别记录。"]):
+        ["多份 Excel 统一映射，保留原始行号。", "按付款单位、金额与收付方向精确配对，所有差异可追溯。", "自动分类与人工结论分别记录。"]):
         col.markdown(f'<div class="step"><div class="step-no">{num}</div><b>{title}</b><p>{description}</p></div>', unsafe_allow_html=True)
     if task:
         counts = {status: sum(g.status == status for g in task.groups) for status in ("已匹配", "未匹配", "异常差异")}
@@ -809,9 +809,23 @@ if page == "对账总览":
             demo_controls()
 
 elif page == "导入与字段确认":
-    st.info("在本机选择授权的脱敏/模拟文件。先确认每份文件的工作表、表头和字段（付款单位与金额必填），再建立新任务。")
+    st.info("在本机选择授权的脱敏/模拟文件。先确认每份文件的工作表、表头和字段（付款单位与金额必填，借贷方向建议映射），再建立新任务。")
     st.caption("两份文件要分别放进「银行流水」和「财务往来账」两个上传框；字段下拉框请核对“付款单位”是否选对，"
-               "对账只比较这一列与金额。")
+               "对账比较这一列、金额与收付方向。")
+    with st.expander("收付方向（借贷）判定口径", expanded=False):
+        st.markdown("""
+| 数据来源 | 列 / 值 | 含义 |
+| --- | --- | --- |
+| 中国银行流水 | `+` | 收入（钱进来了） |
+| 中国银行流水 | `−` | 支出（钱出去了） |
+| 其他银行流水 | 贷方 | 收入（钱进来了） |
+| 其他银行流水 | 借方 | 支出（钱出去了） |
+| 企业账（财务往来账） | 借方 | 收入 |
+| 企业账（财务往来账） | 贷方 | 支出 |
+""")
+        st.caption("把带借/贷、+/−、收/付的那一列映射到「借贷方向 / 符号」即可；中国银行流水不分借贷，"
+                   "直接看符号列，金额自带正负号时也可以不映射。没有该列时按金额正负号判断（`-` 为支出）。"
+                   "方向决定有符号金额，所以它和对账依据一起参与匹配；借贷方向与金额符号冲突时会写入「提示」供复核。")
     for source, label in SOURCES.items():
         with st.expander(label, expanded=True):
             uploads = st.file_uploader(f"选择{label}文件", type=["xlsx", "xls"], accept_multiple_files=True, key="upload_" + source)
@@ -885,6 +899,7 @@ elif page == "导入与字段确认":
                          "付款单位列": mapping.get("name") or "未映射",
                          "金额列": mapping.get("amount") or "未映射",
                          "业务日期列": mapping.get("date") or "未映射",
+                         "借贷方向列": mapping.get("direction") or "未映射（按金额符号）",
                          "记录数": len(item["records"])})
         st.dataframe(rows, hide_index=True, width="stretch")
         st.caption("若“付款单位列”显示的不是单位名称列，请回到上方下拉框改正后重新确认；映射用错时结果会全部落到异常差异/未匹配。")
@@ -998,7 +1013,8 @@ elif page == "结果与人工复核":
                     st.caption("排序分用于缩小范围，不是匹配概率；付款单位与金额一致也不会自动建立关联。")
                     st.caption("模型说明可能有误。程序核对结果单独列出字段是否一致；缺少字段不表示一致。")
                     minimal = lambda r: {"id": r.id, "name": r.name, "date": r.date,
-                                         "amount": money(r.signed_cents)}
+                                         "amount": money(r.signed_cents),
+                                         "direction": DIRECTION_LABELS.get(r.direction, r.direction)}
                     if st.button("请 AI 解释候选", key="candidate_ai_" + pid,
                                  disabled=not ai_ok, help=None if ai_ok else _ai["hint"]):
                         submit_ai("candidate", {"record": minimal(record_map[record_id]),

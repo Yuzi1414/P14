@@ -1,4 +1,4 @@
 P14 two-party reconciliation
-rule demo-2.0
-basis payer_name + amount
+rule demo-3.0
+basis payer_name + amount + direction
 build 2026-12-04

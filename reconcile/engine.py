@@ -10,7 +10,7 @@ import unicodedata
 from collections import defaultdict
 from difflib import SequenceMatcher
 
-from .models import GroupResult, PairResult
+from .models import DIRECTION_LABELS, GroupResult, PairResult
 
 MATCHED, UNMATCHED, EXCEPTION = "已匹配", "未匹配", "异常差异"
 RELATION = "bank-ledger"
@@ -77,7 +77,7 @@ def evaluate(left, right, key="人工关联", manual=False):
             status = EXCEPTION
         else:
             status = MATCHED
-            reasons = ["付款单位与金额一致"]
+            reasons = ["付款单位、金额与收付方向一致"]
     if manual:
         reasons = ["人工建立关联"] + reasons
     return _pair(left, right, status, reasons, key, manual)
@@ -104,7 +104,7 @@ def match_records(records):
                     if len(left) > 1 else "")
             for a, b in zip(left, right):
                 pairs.append(_pair([a], [b], MATCHED,
-                                   ["付款单位与金额一致"] + ([note] if note else []), label))
+                                   ["付款单位、金额与收付方向一致"] + ([note] if note else []), label))
                 used.update((a.id, b.id))
         else:
             # Counts differ: no pairing is provable, so every record stays open.
@@ -135,6 +135,32 @@ def match_records(records):
                  f"往来「{b.name}」，需人工确认"],
                 f"金额:{yuan(amount)}"))
             used.update((a.id, b.id))
+
+    # Same payer, same absolute amount, opposite 收付方向: usually a refund booked
+    # the wrong way or a sign/借贷 mapping problem, so surface it as an exception
+    # instead of leaving two unexplained unmatched rows.
+    left = [r for r in bank if r.id not in used]
+    right = [r for r in ledger if r.id not in used]
+    by_payer_left, by_payer_right = defaultdict(list), defaultdict(list)
+    for record in left:
+        if record.signed_cents is not None and normalize_name(record.name):
+            by_payer_left[(normalize_name(record.name), abs(record.signed_cents))].append(record)
+    for record in right:
+        if record.signed_cents is not None and normalize_name(record.name):
+            by_payer_right[(normalize_name(record.name), abs(record.signed_cents))].append(record)
+    for key in sorted(set(by_payer_left) & set(by_payer_right)):
+        if len(by_payer_left[key]) != 1 or len(by_payer_right[key]) != 1:
+            continue
+        a, b = by_payer_left[key][0], by_payer_right[key][0]
+        if a.direction == b.direction:
+            continue
+        pairs.append(_pair(
+            [a], [b], EXCEPTION,
+            [f"付款单位与金额一致（{yuan(key[1])} 元），但收付方向相反："
+             f"银行「{DIRECTION_LABELS.get(a.direction, a.direction)}」/ "
+             f"往来「{DIRECTION_LABELS.get(b.direction, b.direction)}」，需人工确认"],
+            f"方向:{key[0]}·{yuan(key[1])}"))
+        used.update((a.id, b.id))
 
     for record in bank + ledger:
         if record.id in used:

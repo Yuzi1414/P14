@@ -10,7 +10,7 @@ from openpyxl import Workbook, load_workbook
 
 from reconcile.demo import load_demo
 from reconcile.engine import assert_coverage, candidate_records, evaluate, run
-from reconcile.exporter import group_rows, workbook_bytes
+from reconcile.exporter import group_rows, record_rows, workbook_bytes
 from reconcile.importer import fingerprint, normalize, parse_amount, parse_date, read_sheet, suggest_mapping
 from reconcile.models import Record
 from reconcile.service import accept_candidate, confirm_all_matched, create_task, delete_group, record_review
@@ -74,7 +74,71 @@ def test_signed_amounts_keep_refunds_apart():
                Record(id="l", source="ledger", file="l.xlsx", sheet="S", row=2, file_hash="l", name="甲",
                       amount_cents=10000, direction="OUT")]
     pairs, groups = run(records)
-    assert groups[0].status == "未匹配"
+    # 同单位同额但收付方向相反：不配对，单列为异常差异并写明方向相反
+    assert groups[0].status == "异常差异"
+    assert "收付方向相反" in "；".join(groups[0].reasons)
+
+
+def test_ledger_direction_uses_enterprise_convention():
+    """企业账口径：借方=收入，贷方=支出。"""
+    data = workbook(["付款单位", "金额", "借贷方向"],
+                    [["甲公司", "100.00", "借方"], ["乙公司", "100.00", "贷方"]])
+    frame = read_sheet(data, "l.xlsx", "明细", 2)
+    mapping = {"name": "付款单位", "amount": "金额", "direction": "借贷方向"}
+    records = normalize(frame, "ledger", "l.xlsx", "明细", 2, mapping, fingerprint(data))
+    assert [(r.direction, r.signed_cents) for r in records] == [("IN", 10000), ("OUT", -10000)]
+    assert "借方" in records[0].direction_note and "收入" in records[0].direction_note
+    assert "贷方" in records[1].direction_note and "支出" in records[1].direction_note
+
+
+def test_bank_direction_symbol_and_credit_debit():
+    """中国银行流水看 +/-；其他银行贷方=收入、借方=支出。"""
+    symbol = workbook(["付款单位", "金额", "符号"], [["甲公司", "100.00", "+"], ["乙公司", "100.00", "-"]])
+    frame = read_sheet(symbol, "b.xlsx", "明细", 2)
+    mapping = {"name": "付款单位", "amount": "金额", "direction": "符号"}
+    records = normalize(frame, "bank", "b.xlsx", "明细", 2, mapping, fingerprint(symbol))
+    assert [(r.direction, r.signed_cents) for r in records] == [("IN", 10000), ("OUT", -10000)]
+
+    debit = workbook(["付款单位", "金额", "借贷标志"],
+                     [["甲公司", "100.00", "贷方"], ["乙公司", "100.00", "借方"]])
+    frame = read_sheet(debit, "b2.xlsx", "明细", 2)
+    mapping = {"name": "付款单位", "amount": "金额", "direction": "借贷标志"}
+    records = normalize(frame, "bank", "b2.xlsx", "明细", 2, mapping, fingerprint(debit))
+    assert [(r.direction, r.signed_cents) for r in records] == [("IN", 10000), ("OUT", -10000)]
+    assert "贷方" in records[0].direction_note and "银行" in records[0].direction_note
+
+
+def test_direction_falls_back_to_amount_sign_or_conflict():
+    """没有借贷列按金额符号；借贷列与金额符号冲突时按借贷取数并提示复核。"""
+    plain = workbook(["付款单位", "金额"], [["甲公司", "-100.00"]])
+    frame = read_sheet(plain, "p.xlsx", "明细", 2)
+    records = normalize(frame, "ledger", "p.xlsx", "明细", 2,
+                        {"name": "付款单位", "amount": "金额"}, fingerprint(plain))
+    assert records[0].direction == "OUT" and records[0].signed_cents == -10000
+    assert records[0].direction_note == "金额为负（支出）"
+
+    conflict = workbook(["付款单位", "金额", "借贷方向"], [["甲公司", "-100.00", "借方"]])
+    frame = read_sheet(conflict, "c.xlsx", "明细", 2)
+    records = normalize(frame, "ledger", "c.xlsx", "明细", 2,
+                        {"name": "付款单位", "amount": "金额", "direction": "借贷方向"}, fingerprint(conflict))
+    assert records[0].direction == "IN" and records[0].signed_cents == 10000
+    assert any("与金额正负号相反" in item for item in records[0].warnings)
+
+    unknown = workbook(["付款单位", "金额", "方向"], [["甲公司", "100.00", "X9"]])
+    frame = read_sheet(unknown, "u.xlsx", "明细", 2)
+    records = normalize(frame, "bank", "u.xlsx", "明细", 2,
+                        {"name": "付款单位", "amount": "金额", "direction": "方向"}, fingerprint(unknown))
+    assert records[0].direction == "IN"
+    assert any("无法识别" in item for item in records[0].warnings)
+
+
+def test_demo_samples_carry_direction_columns(task):
+    """合成样例带「符号 / 借贷方向」列，两类方向都能演示。"""
+    assert {r.direction for r in task.records} == {"IN", "OUT"}
+    assert all(r.direction_note for r in task.records)
+    assert any("符号" in r.direction_note for r in task.records if r.source == "bank")
+    assert any("借方" in r.direction_note for r in task.records if r.source == "ledger")
+    assert task.rules["basis"] == ["payer_name", "amount", "direction"]
 
 
 @pytest.mark.parametrize("value,cents", [("￥1,234.56",123456), ("(100.00)",-10000), ("0.01",1), ("0.100",10), ("−1.00",-100)])
@@ -321,8 +385,19 @@ def test_export_roundtrip_and_formula_safety(task):
 
 def test_group_rows_have_two_party_columns(task):
     row = group_rows(task)[0]
-    assert {"付款单位", "金额(元)", "差额(元)", "自动分类"} <= set(row)
+    assert {"付款单位", "金额(元)", "差额(元)", "自动分类", "收付方向"} <= set(row)
     assert "银行-收费差额(元)" not in row
+
+
+def test_rows_show_direction_basis(task):
+    """收付方向与方向依据随记录、结果组一起展示，导出也带上。"""
+    record = next(r for r in record_rows(task) if r["来源"] == "银行流水")
+    assert record["收付方向"] in ("收入", "支出")
+    assert record["方向依据"]
+    assert all(g["收付方向"] in ("收入", "支出", "") for g in group_rows(task))
+    book = load_workbook(io.BytesIO(workbook_bytes(task)))
+    header = [c.value for c in book["标准化数据"][1]]
+    assert {"收付方向", "方向依据"} <= set(header)
 
 
 def test_export_long_text_preserved_in_segments(task):

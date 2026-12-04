@@ -181,8 +181,9 @@ def validate_suggestion(kind, payload, response):
             bank = payload.get("record") or payload.get("bank") or {}
             chosen = next(c for c in payload["candidates"] if c["id"] == parsed.candidate_id)
             result["verified_facts"] = {
-                field + "_exact": bank[field] == chosen[field] if bank.get(field) and chosen.get(field) else None
-                for field in ("name", "date", "amount")
+                field + "_exact": (bank.get(field) == chosen.get(field)
+                                   if bank.get(field) and chosen.get(field) else None)
+                for field in ("name", "date", "amount", "direction")
             }
         return result
     except ValidationError as exc:
@@ -193,7 +194,7 @@ def _instruction(kind):
     if kind == "mapping":
         return (
             "你是财务对账字段助手。将输入列名映射到标准字段。只输出确定的映射，无法识别就省略。"
-            "金额与付款单位不能改写；日期仅作备注。cleaning_notes仅写待人工确认的清洗建议。"
+            "金额、付款单位与收付方向（借贷）不能改写；日期仅作备注。cleaning_notes仅写待人工确认的清洗建议。"
         )
     return (
         "你是对账候选解释助手。只能从给定候选中选择一个candidate_id，证据不足返回null。"
