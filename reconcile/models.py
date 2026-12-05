@@ -3,7 +3,10 @@ from typing import Literal
 
 Source = Literal["bank", "ledger"]
 SOURCES = {"bank": "银行流水", "ledger": "财务往来账"}
-FIELDS = {"name": "付款单位", "amount": "金额", "date": "业务日期",
+FIELDS = {"name": "付款单位",
+          "date": "业务日期",
+          "amount": "金额（收入 / 收方列）",
+          "amount_out": "金额（支出 / 付方列）",
           "direction": "借贷方向 / 符号"}
 DIRECTION_LABELS = {"IN": "收入", "OUT": "支出"}
 RULE_VERSION = "demo-3.0"

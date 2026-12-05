@@ -826,6 +826,9 @@ elif page == "导入与字段确认":
         st.caption("把带借/贷、+/−、收/付的那一列映射到「借贷方向 / 符号」即可；中国银行流水不分借贷，"
                    "直接看符号列，金额自带正负号时也可以不映射。没有该列时按金额正负号判断（`-` 为支出）。"
                    "方向决定有符号金额，所以它和对账依据一起参与匹配；借贷方向与金额符号冲突时会写入「提示」供复核。")
+        st.caption("**很多银行导出的是「借方发生额（支取）/ 贷方发生额（收入）」两列**：把收入那列选到"
+                   "「金额（收入 / 收方列）」，支出那列选到「金额（支出 / 付方列）」，方向由哪一列有金额决定，"
+                   "页面会自动隐藏借贷方向这一项。单列金额的表把金额列选到「金额（收入 / 收方列）」即可。")
     for source, label in SOURCES.items():
         with st.expander(label, expanded=True):
             uploads = st.file_uploader(f"选择{label}文件", type=["xlsx", "xls"], accept_multiple_files=True, key="upload_" + source)
@@ -848,7 +851,7 @@ elif page == "导入与字段确认":
                         header = int(st.number_input("表头所在行", min_value=1, max_value=100, value=1, key=ikey + "_header"))
                         frame = read_sheet(content, upload.name, selected_sheet, header)
                         st.dataframe(frame.head(8).astype(str), hide_index=True, width="stretch")
-                        defaults = suggest_mapping(frame.columns, frame)
+                        defaults = suggest_mapping(frame.columns, frame, source)
                         if st.button("请 AI 建议字段与清洗方式", key=ikey + "_ai",
                                      disabled=not ai_ok, help=None if ai_ok else _ai["hint"]):
                             submit_ai("mapping", {"standard_fields": FIELDS, "columns": list(frame.columns),
@@ -863,8 +866,15 @@ elif page == "导入与字段确认":
                                         st.session_state[ikey + "_map_" + item["field"]] = item["column"]
                         columns = [""] + list(frame.columns)
                         mapping = {}
+                        # 表里是「借方发生额 / 贷方发生额」两列金额时，方向由哪一列有金额决定，
+                        # 借贷方向这一项就用不上，直接隐藏，避免多选一次还选错。
+                        two_columns = bool(defaults.get("amount_out"))
                         left, right = st.columns(2)
                         for idx, (field, field_label) in enumerate(FIELDS.items()):
+                            if field == "direction" and two_columns:
+                                mapping[field] = ""
+                                st.session_state.pop(ikey + "_map_" + field, None)
+                                continue
                             with (left if idx % 2 == 0 else right):
                                 widget_key = ikey + "_map_" + field
                                 if widget_key in st.session_state and st.session_state[widget_key] not in columns:
@@ -872,9 +882,13 @@ elif page == "导入与字段确认":
                                 mapping[field] = st.selectbox(field_label, columns,
                                     index=columns.index(defaults[field]) if defaults[field] in columns else 0,
                                     format_func=lambda value: value or "未映射", key=widget_key)
-                        if not mapping.get("direction"):
+                        if mapping.get("amount_out"):
+                            st.caption(f"两列金额：收入取「{mapping.get('amount') or '未映射'}」，"
+                                       f"支出取「{mapping['amount_out']}」；方向由哪一列有金额决定，不需要再选借贷方向。")
+                        elif not mapping.get("direction"):
                             st.caption("未找到可识别的借贷方向 / 符号列：本工作表按金额正负号判断收付方向"
-                                       "（负数为支出）。若表里有借/贷、收/付、+/− 列，请在上面手动选择。")
+                                       "（负数为支出）。若表里有借/贷、收/付、+/− 列，或分成"
+                                       "「借方发生额 / 贷方发生额」两列，请在上面手动选择。")
                         if st.button("确认映射并加入待对账数据", key=ikey + "_confirm"):
                             if not actor.strip():
                                 st.error("请在左侧填写操作人")
@@ -901,6 +915,7 @@ elif page == "导入与字段确认":
             rows.append({**{k: v for k, v in meta.items() if k not in ("映射", "文件哈希")},
                          "付款单位列": mapping.get("name") or "未映射",
                          "金额列": mapping.get("amount") or "未映射",
+                         "支出金额列": mapping.get("amount_out") or "—",
                          "业务日期列": mapping.get("date") or "未映射",
                          "借贷方向列": mapping.get("direction") or "未映射（按金额符号）",
                          "记录数": len(item["records"])})

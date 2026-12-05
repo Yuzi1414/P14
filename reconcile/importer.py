@@ -14,9 +14,14 @@ from .models import FIELDS, SOURCES, Record
 
 ALIASES = {
     "name": ["付款单位", "付款方", "付款人", "付款单位名称", "单位名称", "对方户名", "对方名称",
-             "往来对象", "户名", "客户名称", "姓名"],
-    "amount": ["金额", "付款金额", "交易金额", "入账金额", "发生额", "记账金额", "收费金额", "缴费金额"],
-    "date": ["业务日期", "日期", "交易日期", "入账日期", "记账日期", "付款日期"],
+             "往来对象", "往来单位", "户名", "客户名称", "姓名"],
+    "date": ["业务日期", "日期", "交易日期", "入账日期", "记账日期", "付款日期", "交易时间", "记账时间"],
+    "amount": ["金额", "付款金额", "交易金额", "入账金额", "发生额", "记账金额", "收费金额", "缴费金额",
+               "收入金额", "收方金额", "存入金额", "收入额", "收款金额"],
+    # 银行流水常见「借方发生额（支取）/ 贷方发生额（收入）」两列：收入列放上面，支出列放这里。
+    # 借 / 贷 两列的含义随来源不同（企业账借=收入），所以不写成固定别名，交给按来源的识别。
+    "amount_out": ["支出金额", "支取金额", "付方金额", "转出金额",
+                   "支出额", "付出金额", "支出发生额", "取款金额", "支取额"],
     # 借贷方向：企业账用「借方 / 贷方」，银行流水用「借 / 贷」或「+ / −」符号
     "direction": ["借贷方向", "借贷标志", "借贷方", "借方贷方", "借贷标识", "借贷", "方向",
                   "收付方向", "收付标志", "收支方向", "收支标志", "交易方向", "资金方向",
@@ -199,16 +204,45 @@ def detect_direction_column(frame, columns):
     return best
 
 
-def suggest_mapping(columns, frame=None):
+def detect_amount_columns(frame, columns, source="bank"):
+    """两列金额的表（借方发生额 / 贷方发生额）按列名配对到收入列、支出列。
+
+    银行流水：贷方=收入、借方=支出；企业账反过来：借方=收入、贷方=支出。
+    余额、日期、账号等列不参与。
+    """
+    income_marker = "借方" if source == "ledger" else "贷方"
+    expense_marker = "贷方" if source == "ledger" else "借方"
+    income_words = ("收入", "收方", "存入", "转入", "进账")
+    expense_words = ("支出", "支取", "付方", "转出", "付出", "出账")
+    skip = ("余额", "日期", "时间", "账号", "户名", "名称", "摘要", "备注", "币种", "利率")
+    income, expense = "", ""
+    for column in columns:
+        flat = _flat_name(column)
+        if any(word in flat for word in skip):
+            continue
+        if not any(word in flat for word in ("发生额", "金额", "额")):
+            continue
+        if not income and (any(word in flat for word in income_words) or income_marker in flat):
+            income = column
+        elif not expense and (any(word in flat for word in expense_words) or expense_marker in flat):
+            expense = column
+    return income, expense
+
+
+def suggest_mapping(columns, frame=None, source="bank"):
     """按列名（以及可选的单元格取值）给出标准字段的建议映射。"""
     columns = list(columns)
     flat = {field: {_flat_name(name) for name in names} for field, names in ALIASES.items()}
     mapping = {field: next((c for c in columns if _flat_name(c) in flat[field]), "")
                for field in ALIASES}
-    if frame is not None and not mapping.get("direction"):
-        picked = detect_direction_column(frame, [c for c in columns if c not in mapping.values()])
-        if picked:
-            mapping["direction"] = picked
+    if frame is not None:
+        if not mapping.get("amount") and not mapping.get("amount_out"):
+            income, expense = detect_amount_columns(frame, columns, source)
+            mapping["amount"], mapping["amount_out"] = income, expense
+        if not mapping.get("direction"):
+            picked = detect_direction_column(frame, [c for c in columns if c not in mapping.values()])
+            if picked:
+                mapping["direction"] = picked
     return mapping
 
 
@@ -250,7 +284,8 @@ def parse_date(value):
     if isinstance(value, (datetime, date)):
         return value.strftime("%Y-%m-%d")
     value = text(value)
-    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y%m%d", "%Y年%m月%d日", "%Y-%m-%d %H:%M:%S"):
+    for fmt in ("%Y-%m-%d", "%Y/%m/%d", "%Y.%m.%d", "%Y%m%d", "%Y年%m月%d日", "%Y-%m-%d %H:%M:%S",
+                "%Y%m%d %H:%M:%S", "%Y-%m-%d %H:%M", "%Y/%m/%d %H:%M:%S"):
         try:
             return datetime.strptime(value, fmt).strftime("%Y-%m-%d")
         except ValueError:
@@ -258,11 +293,36 @@ def parse_date(value):
     raise ValueError("日期无法解析，请采用明确年月日格式")
 
 
+def column_cents(value):
+    """两列金额（借方 / 贷方发生额）里的一格：空、0、破折号都算 0 元。"""
+    raw = text(value).strip()
+    if not raw or raw in {"-", "--", "—", "——", "/"}:
+        return 0
+    return abs(parse_amount(raw))
+
+
+def two_column_amount(in_cents, out_cents, in_name, out_name):
+    """收入列 + 支出列：哪一列有金额，方向就是哪一边。
+
+    返回 (amount_cents, direction, note, error)。两列同时有金额说明数据有问题，
+    不猜方向，直接记为错误让复核处理。
+    """
+    inside, outside = abs(int(in_cents or 0)), abs(int(out_cents or 0))
+    if inside and outside:
+        return None, "IN", "收入列与支出列同时有金额", \
+            "同一行同时填了收入与支出金额，无法判断收付方向"
+    if outside:
+        return outside, "OUT", f"取「{out_name}」列（支出）", ""
+    if inside:
+        return inside, "IN", f"取「{in_name}」列（收入）", ""
+    return 0, "IN", "收入列与支出列都是 0", ""
+
+
 def normalize(frame, source, filename, sheet, header_row, mapping, file_hash):
     if source not in SOURCES:
         raise ValueError("未知数据来源")
-    if not mapping.get("amount"):
-        raise ValueError("必须映射金额字段")
+    if not (mapping.get("amount") or mapping.get("amount_out")):
+        raise ValueError("必须映射金额字段（收入列或支出列至少一个）")
     if not mapping.get("name"):
         raise ValueError("必须映射付款单位字段")
     selected = [c for c in mapping.values() if c]
@@ -270,6 +330,7 @@ def normalize(frame, source, filename, sheet, header_row, mapping, file_hash):
         raise ValueError("同一列不能映射到多个标准字段")
     if any(c not in frame.columns for c in selected):
         raise ValueError("映射包含不存在的列")
+    two_columns = bool(mapping.get("amount_out"))
     records = []
     for i, row in enumerate(frame.to_dict("records")):
         raw = {str(k): v if isinstance(v, str) else text(v) for k, v in row.items()}
@@ -287,16 +348,32 @@ def normalize(frame, source, filename, sheet, header_row, mapping, file_hash):
         if not record.name:
             record.warnings.append("付款单位为空：无法自动对账")
         signed = None
-        try:
-            signed = parse_amount(get("amount"))
-            record.amount_cents = abs(signed)
-        except ValueError as exc:
-            record.errors.append(str(exc))
-        # 方向优先取「借贷方向 / 符号」列，没有该列才退回金额正负号。
-        record.direction, record.direction_note, direction_warning = resolve_direction(
-            source, get("direction"), signed)
-        if direction_warning:
-            record.warnings.append(direction_warning)
+        if two_columns:
+            # 借方发生额 / 贷方发生额两列：方向由哪一列有金额决定
+            try:
+                in_cents = column_cents(get("amount")) if mapping.get("amount") else 0
+                out_cents = column_cents(get("amount_out"))
+            except ValueError as exc:
+                record.errors.append(str(exc))
+                in_cents = out_cents = 0
+            amount, direction, note, error = two_column_amount(
+                in_cents, out_cents, mapping.get("amount") or "收入列", mapping["amount_out"])
+            record.amount_cents, record.direction, record.direction_note = amount, direction, note
+            if error:
+                record.errors.append(error)
+            if not amount and not error:
+                record.warnings.append("收入与支出金额都是 0")
+        else:
+            try:
+                signed = parse_amount(get("amount"))
+                record.amount_cents = abs(signed)
+            except ValueError as exc:
+                record.errors.append(str(exc))
+            # 方向优先取「借贷方向 / 符号」列，没有该列才退回金额正负号。
+            record.direction, record.direction_note, direction_warning = resolve_direction(
+                source, get("direction"), signed)
+            if direction_warning:
+                record.warnings.append(direction_warning)
         record.currency = "CNY"
         if mapping.get("date"):
             try:

@@ -165,6 +165,61 @@ def test_direction_detection_ignores_amount_and_note_columns():
     assert suggest_mapping(frame.columns, frame)["direction"] == ""
 
 
+def test_two_column_bank_statement_uses_amount_column_direction():
+    """银行「借方发生额（支取）/ 贷方发生额（收入）」两列：哪一列有金额就按哪一边。"""
+    data = workbook(["交易时间", "对方户名", "借方发生额（支取）", "贷方发生额（收入）", "余额"],
+                    [["20261118 13:11:07", "甲公司", "7600", "0", "620304.32"],
+                     ["20261119 16:35:13", "乙公司", "0", "15621", "575916.32"],
+                     ["20261120 17:23:45", "", "1", "0", "575916.31"]])
+    frame = read_sheet(data, "b.xlsx", "明细", 2)
+    mapping = suggest_mapping(frame.columns, frame, "bank")
+    assert mapping["name"] == "对方户名"
+    assert mapping["amount"] == "贷方发生额（收入）"
+    assert mapping["amount_out"] == "借方发生额（支取）"
+    assert mapping["date"] == "交易时间"
+    records = normalize(frame, "bank", "b.xlsx", "明细", 2, mapping, fingerprint(data))
+    assert [(r.direction, r.signed_cents) for r in records] == \
+        [("OUT", -760000), ("IN", 1562100), ("OUT", -100)]
+    assert "借方发生额（支取）" in records[0].direction_note
+    assert records[0].date == "2026-11-18"
+
+
+def test_two_column_ledger_keeps_enterprise_direction():
+    """企业账的借方发生额是收入、贷方发生额是支出，不能被当银行口径反过来。"""
+    data = workbook(["业务日期", "往来单位", "借方发生额", "贷方发生额"],
+                    [["2026-11-02", "甲公司", "100.00", "0"],
+                     ["2026-11-03", "乙公司", "0", "50.00"]])
+    frame = read_sheet(data, "l.xlsx", "明细", 2)
+    mapping = suggest_mapping(frame.columns, frame, "ledger")
+    assert mapping["amount"] == "借方发生额"
+    assert mapping["amount_out"] == "贷方发生额"
+    records = normalize(frame, "ledger", "l.xlsx", "明细", 2, mapping, fingerprint(data))
+    assert [(r.direction, r.signed_cents) for r in records] == [("IN", 10000), ("OUT", -5000)]
+
+
+def test_two_column_amount_filled_on_both_sides_is_an_error():
+    data = workbook(["付款单位", "借方发生额", "贷方发生额"], [["甲公司", "100.00", "100.00"]])
+    frame = read_sheet(data, "b.xlsx", "明细", 2)
+    mapping = {"name": "付款单位", "amount": "贷方发生额", "amount_out": "借方发生额"}
+    records = normalize(frame, "bank", "b.xlsx", "明细", 2, mapping, fingerprint(data))
+    assert records[0].amount_cents is None
+    assert any("同时填了收入与支出" in item for item in records[0].errors)
+
+
+def test_two_column_without_income_column_stays_expense():
+    data = workbook(["付款单位", "借方发生额"], [["甲公司", "100.00"], ["乙公司", ""]])
+    frame = read_sheet(data, "b.xlsx", "明细", 2)
+    mapping = {"name": "付款单位", "amount_out": "借方发生额"}
+    records = normalize(frame, "bank", "b.xlsx", "明细", 2, mapping, fingerprint(data))
+    assert records[0].direction == "OUT" and records[0].signed_cents == -10000
+    assert records[1].amount_cents == 0 and records[1].warnings
+
+
+def test_date_parsing_accepts_datetime_compact_format():
+    assert parse_date("20261118 13:11:07") == "2026-11-18"
+    assert parse_date("2026-11-18 13:11:07") == "2026-11-18"
+
+
 def test_demo_samples_carry_direction_columns(task):
     """合成样例带「符号 / 借贷方向」列，两类方向都能演示。"""
     assert {r.direction for r in task.records} == {"IN", "OUT"}
