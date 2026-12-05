@@ -1,2 +1,2 @@
-build 2026-12-05T12:16+08:00
-two-column amount columns (借方/贷方发生额) + direction auto-detect
+build 2026-12-05T13:46+08:00
+auto header row + skip summary/blank rows

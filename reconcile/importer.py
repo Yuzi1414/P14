@@ -160,6 +160,41 @@ def read_sheet(content: bytes, filename: str, sheet: str, header_row: int = 1):
     return frame
 
 
+HEADER_HINTS = ("日期", "时间", "对方户名", "付款单位", "单位名称", "户名", "账号", "金额",
+                "发生额", "收入", "支出", "借方", "贷方", "余额", "摘要", "币种", "用途", "备注")
+SUMMARY_WORDS = ("合计", "总计", "总支出", "总收入", "总笔数", "笔数", "小计")
+
+
+def guess_header_row(content, filename, sheet, limit=30):
+    """在前 30 行里找最像表头的一行（银行流水通常前面还有标题、账号、起止日期几行）。"""
+    try:
+        raw = pd.read_excel(io.BytesIO(content), sheet_name=sheet, header=None, nrows=limit,
+                            dtype=object, keep_default_na=False, engine=_engine(filename))
+    except (ValueError, OSError, KeyError):
+        return 1
+    best_row, best_score = 1, 0.0
+    for index in range(len(raw)):
+        cells = [str(value).strip() for value in raw.iloc[index].tolist()]
+        filled = [cell for cell in cells if cell]
+        if len(filled) < 2:
+            continue
+        hits = sum(1 for cell in cells if any(hint in cell for hint in HEADER_HINTS))
+        score = hits + 0.1 * len(filled)
+        if score > best_score:
+            best_row, best_score = index + 1, score
+    return best_row if best_score >= 2 else 1
+
+
+def summary_row_count(frame):
+    """数一下表里像“合计 / 总支出笔数”这种汇总行，导入时提示用户先删掉。"""
+    count = 0
+    for row in frame.to_dict("records"):
+        joined = " ".join(str(value) for value in row.values())
+        if any(word in joined for word in SUMMARY_WORDS):
+            count += 1
+    return count
+
+
 def _flat_name(value):
     """列名归一：全角/半角、空格、括号、标点都去掉，减少「借贷方向（借/贷）」这类差异。"""
     text_value = unicodedata.normalize("NFKC", str(value))
@@ -293,6 +328,15 @@ def parse_date(value):
     raise ValueError("日期无法解析，请采用明确年月日格式")
 
 
+def _is_number(value):
+    """付款单位列是纯数字时，通常是合计行/统计行，不是单位名称。"""
+    try:
+        float(str(value).replace(",", "").replace("，", ""))
+        return True
+    except ValueError:
+        return False
+
+
 def column_cents(value):
     """两列金额（借方 / 贷方发生额）里的一格：空、0、破折号都算 0 元。"""
     raw = text(value).strip()
@@ -318,7 +362,7 @@ def two_column_amount(in_cents, out_cents, in_name, out_name):
     return 0, "IN", "收入列与支出列都是 0", ""
 
 
-def normalize(frame, source, filename, sheet, header_row, mapping, file_hash):
+def normalize(frame, source, filename, sheet, header_row, mapping, file_hash, skipped=None):
     if source not in SOURCES:
         raise ValueError("未知数据来源")
     if not (mapping.get("amount") or mapping.get("amount_out")):
@@ -340,11 +384,25 @@ def normalize(frame, source, filename, sheet, header_row, mapping, file_hash):
         row_no = header_row + 1 + i
         rid = hashlib.sha256(f"{source}:{file_hash}:{sheet}:{row_no}".encode()).hexdigest()[:20]
         get = lambda f: row.get(mapping.get(f, ""), "")
+        name = text(get("name"))
+        date_text = text(get("date")) if mapping.get("date") else ""
+        in_text = text(get("amount")).strip() if mapping.get("amount") else ""
+        out_text = text(get("amount_out")).strip() if mapping.get("amount_out") else ""
+        blank_row = not any(str(v).strip() for v in raw.values())
+        joined_raw = " ".join(str(v) for v in raw.values())
+        structural_name = not name or _is_number(name)
+        # 非交易行：银行导出常见的「摘要」子表头、合计行、统计行。
+        # 付款单位为空或是数字，没有日期，并且金额列没有值（或整行带「合计 / 笔数 / 总收入」字样）。
+        if not blank_row and structural_name and not date_text and (
+                (not in_text and not out_text) or any(word in joined_raw for word in SUMMARY_WORDS)):
+            if skipped is not None:
+                skipped.append(row_no)
+            continue
         record = Record(id=rid, source=source, file=Path(filename).name, sheet=sheet,
                         row=row_no, file_hash=file_hash, raw=raw)
-        if not any(str(v).strip() for v in raw.values()):
+        if blank_row:
             record.errors.append("空白行：保留位置，不参与自动匹配")
-        record.name = text(get("name"))
+        record.name = name
         if not record.name:
             record.warnings.append("付款单位为空：无法自动对账")
         signed = None
@@ -383,4 +441,11 @@ def normalize(frame, source, filename, sheet, header_row, mapping, file_hash):
             if not record.date:
                 record.warnings.append("业务日期为空（仅作备注，不参与对账判定）")
         records.append(record)
+    # 表尾的合计行常是「只有金额、没有付款单位和日期」，连同它前面的空行一起跳过
+    while records and not records[-1].name and not records[-1].date:
+        if skipped is not None:
+            skipped.append(records[-1].row)
+        records.pop()
+    if skipped is not None:
+        skipped.sort()
     return records

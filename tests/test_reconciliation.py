@@ -11,7 +11,8 @@ from openpyxl import Workbook, load_workbook
 from reconcile.demo import load_demo
 from reconcile.engine import assert_coverage, candidate_records, evaluate, run
 from reconcile.exporter import group_rows, record_rows, workbook_bytes
-from reconcile.importer import fingerprint, normalize, parse_amount, parse_date, read_sheet, suggest_mapping
+from reconcile.importer import (fingerprint, guess_header_row, normalize, parse_amount, parse_date,
+                                read_sheet, suggest_mapping, summary_row_count)
 from reconcile.models import Record
 from reconcile.service import accept_candidate, confirm_all_matched, create_task, delete_group, record_review
 from reconcile.storage import Store, review_status
@@ -218,6 +219,83 @@ def test_two_column_without_income_column_stays_expense():
 def test_date_parsing_accepts_datetime_compact_format():
     assert parse_date("20261118 13:11:07") == "2026-11-18"
     assert parse_date("2026-11-18 13:11:07") == "2026-11-18"
+
+
+def test_header_row_guess_and_summary_warning():
+    """银行导出的表前面常有标题、账号、起止日期几行：自动找表头，并提示末尾合计行。"""
+    from openpyxl import Workbook
+    book = Workbook()
+    ws = book.active
+    ws.title = "明细"
+    ws.append(["杭州皮猫逗逗商贸有限公司", "", "", "", "", 46296])
+    ws.append(["银行", "", "对公", "", "", ""])
+    ws.append(["日期", "", "对方户名", "借方金额（收入）", "贷方金额（支出）", "借方余额（结存）"])
+    ws.append(["", "摘要", "", "", "", 189011.61])
+    ws.append(["12日", "转取", "杭州汇联物业管理有限公司", "", 3624.36, 185387.25])
+    ws.append(["22日", "公共缴费", "待报解预算收入－国库信息处理系统扣税", "", 12809.02, 172576.43])
+    ws.append(["合计", "", 16566.06, "", "", ""])
+    out = io.BytesIO()
+    book.save(out)
+    data = out.getvalue()
+    assert guess_header_row(data, "皮猫.xlsx", "明细") == 3
+    frame = read_sheet(data, "皮猫.xlsx", "明细", 3)
+    assert list(frame.columns)[2] == "对方户名"
+    assert summary_row_count(frame) == 1
+    # 简单表（表头就在第 1 行）不要被误判
+    plain = Workbook()
+    plain.active.append(["付款单位", "金额"])
+    plain.active.append(["甲公司", "100.00"])
+    buf = io.BytesIO()
+    plain.save(buf)
+    assert guess_header_row(buf.getvalue(), "s.xlsx", "Sheet") == 1
+
+
+def test_non_transaction_rows_are_skipped_and_counted():
+    """摘要子表头、合计行、说明行不算交易，跳过并记录行号。"""
+    from openpyxl import Workbook
+    book = Workbook()
+    ws = book.active
+    ws.title = "明细"
+    ws.append(["日期", "摘要", "对方户名", "借方金额（收入）", "贷方金额（支出）"])
+    ws.append(["", "摘要", "", "", ""])
+    ws.append(["12日", "转取", "杭州汇联物业管理有限公司", "", 3624.36])
+    ws.append(["", "", 16566.06, "", ""])
+    ws.append(["", "说明文字", "", "", ""])
+    out = io.BytesIO()
+    book.save(out)
+    data = out.getvalue()
+    frame = read_sheet(data, "a.xlsx", "明细", 1)
+    skipped = []
+    records = normalize(frame, "ledger", "a.xlsx", "明细", 1,
+                        {"name": "对方户名", "amount": "借方金额（收入）", "amount_out": "贷方金额（支出）"},
+                        fingerprint(data), skipped)
+    assert len(records) == 1 and records[0].name == "杭州汇联物业管理有限公司"
+    assert skipped == [2, 4, 5]
+
+
+def test_trailing_total_rows_are_skipped():
+    """表尾「只有金额、没有付款单位和日期」的合计行（及其前面的空行）要跳过。"""
+    from openpyxl import Workbook
+    book = Workbook()
+    ws = book.active
+    ws.title = "明细"
+    ws.append(["日期", "对方户名", "借方金额（收入）", "贷方金额（支出）"])
+    ws.append(["2026-10-12", "杭州汇联物业管理有限公司", "", 3624.36])
+    ws.append(["2026-10-22", "待报解预算收入－国库信息处理系统扣税", "", 12809.02])
+    ws.append(["", "", "", ""])
+    ws.append(["", "", "", 16566.06])
+    out = io.BytesIO()
+    book.save(out)
+    data = out.getvalue()
+    frame = read_sheet(data, "a.xlsx", "明细", 1)
+    skipped = []
+    records = normalize(frame, "ledger", "a.xlsx", "明细", 1,
+                        {"name": "对方户名", "date": "日期",
+                         "amount": "借方金额（收入）", "amount_out": "贷方金额（支出）"},
+                        fingerprint(data), skipped)
+    assert len(records) == 2
+    assert sum(r.signed_cents for r in records) == -1643338
+    assert skipped == [4, 5]
 
 
 def test_demo_samples_carry_direction_columns(task):

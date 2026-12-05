@@ -21,7 +21,8 @@ from reconcile.auth import build_auth
 from reconcile.demo import load_demo
 from reconcile.engine import candidate_records
 from reconcile.exporter import group_rows, money, record_rows, workbook_bytes
-from reconcile.importer import fingerprint, normalize, read_sheet, sheet_names, suggest_mapping
+from reconcile.importer import (fingerprint, guess_header_row, normalize, read_sheet, sheet_names,
+                                suggest_mapping, summary_row_count)
 from reconcile.models import DIRECTION_LABELS, FIELDS, RULE_VERSION, SOURCES, Task
 from reconcile.service import accept_candidate, confirm_all_matched, create_task, delete_group, record_review
 from reconcile.storage import build_store, review_status, timestamp
@@ -848,9 +849,17 @@ elif page == "导入与字段确认":
                     for selected_sheet in selected_sheets:
                         ikey = key + "_" + selected_sheet
                         st.caption("工作表：" + selected_sheet)
-                        header = int(st.number_input("表头所在行", min_value=1, max_value=100, value=1, key=ikey + "_header"))
+                        header_key = ikey + "_header"
+                        if header_key not in st.session_state:
+                            st.session_state[header_key] = guess_header_row(content, upload.name, selected_sheet)
+                        header = int(st.number_input("表头所在行（已自动识别，可改）", min_value=1, max_value=100,
+                                                     key=header_key))
                         frame = read_sheet(content, upload.name, selected_sheet, header)
                         st.dataframe(frame.head(8).astype(str), hide_index=True, width="stretch")
+                        _summary_rows = summary_row_count(frame)
+                        if _summary_rows:
+                            st.warning(f"检测到 {_summary_rows} 行疑似合计 / 统计行（含「合计、笔数、总收入」等字样）。"
+                                       "这些行会被当成交易记录，建议先在 Excel 里删掉再导入。")
                         defaults = suggest_mapping(frame.columns, frame, source)
                         if st.button("请 AI 建议字段与清洗方式", key=ikey + "_ai",
                                      disabled=not ai_ok, help=None if ai_ok else _ai["hint"]):
@@ -893,12 +902,17 @@ elif page == "导入与字段确认":
                             if not actor.strip():
                                 st.error("请在左侧填写操作人")
                             else:
-                                records = normalize(frame, source, upload.name, selected_sheet, header, mapping, digest)
+                                skipped = []
+                                records = normalize(frame, source, upload.name, selected_sheet, header,
+                                                    mapping, digest, skipped)
                                 st.session_state.staged[ikey] = {"records": records, "meta": {
                                     "来源": source, "文件": upload.name, "文件哈希": digest,
                                     "工作表": selected_sheet, "表头行": header, "映射": mapping,
+                                    "跳过行": skipped,
                                     "确认人": actor, "确认时间": timestamp(), "AI建议": bool(suggestion)}}
-                                st.success(f"已确认 {len(records)} 行；同文件同工作表再次确认会替换暂存，不重复添加。")
+                                note = (f"；跳过 {len(skipped)} 行非交易行（合计 / 说明行，行号 {skipped[:6]}）"
+                                        if skipped else "")
+                                st.success(f"已确认 {len(records)} 行{note}；同文件同工作表再次确认会替换暂存，不重复添加。")
                                 _touch_active()
                                 log_action("确认字段映射", f"{SOURCES[source]} / {upload.name} / {selected_sheet} · {len(records)} 行")
                 except (ValueError, OSError, KeyError) as exc:
@@ -912,13 +926,14 @@ elif page == "导入与字段确认":
         for item in staged.values():
             meta = item["meta"]
             mapping = meta.get("映射", {})
-            rows.append({**{k: v for k, v in meta.items() if k not in ("映射", "文件哈希")},
+            rows.append({**{k: v for k, v in meta.items() if k not in ("映射", "文件哈希", "跳过行")},
                          "付款单位列": mapping.get("name") or "未映射",
                          "金额列": mapping.get("amount") or "未映射",
                          "支出金额列": mapping.get("amount_out") or "—",
                          "业务日期列": mapping.get("date") or "未映射",
                          "借贷方向列": mapping.get("direction") or "未映射（按金额符号）",
-                         "记录数": len(item["records"])})
+                         "记录数": len(item["records"]),
+                         "跳过行数": len(meta.get("跳过行", []))})
         st.dataframe(rows, hide_index=True, width="stretch")
         st.caption("若“付款单位列”显示的不是单位名称列，请回到上方下拉框改正后重新确认；映射用错时结果会全部落到异常差异/未匹配。")
         remove = st.multiselect("移除暂存工作表", list(staged), format_func=lambda k: staged[k]["meta"]["文件"] + " / " + staged[k]["meta"]["工作表"])
